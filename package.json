@@ -1,0 +1,31 @@
+{
+  "name": "pg-throttle",
+  "version": "0.1.0",
+  "description": "Durable Postgres job queue with multi-level, multi-window rate limiting — no Redis, zero dependencies",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "type": "commonjs",
+  "files": ["index.js", "index.d.ts", "src", "CHANGELOG.md"],
+  "keywords": [
+    "postgres",
+    "postgresql",
+    "pg",
+    "queue",
+    "job-queue",
+    "task-queue",
+    "worker",
+    "rate-limit",
+    "rate-limiter",
+    "throttle"
+  ],
+  "author": "Sardor Bayramov <bayramovsardor@gmail.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Bayramooov/pg-throttle.git"
+  },
+  "homepage": "https://github.com/Bayramooov/pg-throttle#readme",
+  "bugs": { "url": "https://github.com/Bayramooov/pg-throttle/issues" },
+  "engines": { "node": ">=18" },
+  "devDependencies": { "pg": "^8.11.0" }
+}
