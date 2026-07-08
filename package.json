@@ -1,11 +1,15 @@
 {
   "name": "pg-throttle",
   "version": "0.1.0",
-  "description": "Durable Postgres job queue with multi-level, multi-window rate limiting — no Redis, zero dependencies",
+  "description": "Durable job queue in your Postgres with multi-level, multi-window rate limiting. No Redis, no broker, zero dependencies.",
   "main": "index.js",
   "types": "index.d.ts",
   "type": "commonjs",
-  "files": ["index.js", "index.d.ts", "src", "CHANGELOG.md"],
+  "exports": {
+    ".": { "types": "./index.d.ts", "default": "./index.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["index.js", "index.d.ts", "src"],
   "keywords": [
     "postgres",
     "postgresql",

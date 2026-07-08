@@ -1,5 +1,5 @@
 export interface Db {
-  query(text: string, params?: unknown[]): Promise<{ rows: any[]; rowCount: number }>;
+  query(text: string, params?: unknown[]): Promise<{ rows: any[]; rowCount: number | null }>;
 }
 
 export interface RateWindow {
@@ -8,20 +8,25 @@ export interface RateWindow {
 }
 export type Rate = RateWindow | RateWindow[];
 
-export interface Job<D = any> {
-  id: number;
+export interface Job<Data = any> {
+  id: string;
   topic: string;
   scope: string | null;
-  data: D;
+  data: Data;
   priority: number;
+  status: 'P' | 'R' | 'C' | 'F';
   retryCount: number;
   startAfter: Date | null;
+  result: any;
+  batchId: string | null;
   createdAt: Date;
+  startedAt: Date | null;
+  completedAt: Date | null;
 }
 
-export interface WorkerOptions<D = any, R = any> {
+export interface WorkerOptions<Data = any, Result = any> {
   topic?: string;
-  handler: (job: Job<D>) => R | Promise<R>;
+  handler: (job: Job<Data>) => Result | Promise<Result>;
   topicRate?: Rate;
   scopeRate?: Rate;
   batchSize?: number;
@@ -32,36 +37,36 @@ export interface WorkerOptions<D = any, R = any> {
   onError?: (err: Error) => void;
 }
 
-export interface JobInput<D = any> {
+export interface JobInput<Data = any> {
   topic?: string;
   scope?: string | null;
-  data?: D;
+  data?: Data;
   priority?: number;
   startAfter?: Date | null;
   batchId?: string;
 }
 
-export interface WorkerEvents<D = any, R = any> {
+export interface WorkerEvents<Data = any, Result = any> {
   started: () => void;
-  active: (job: Job<D>) => void;
-  completed: (job: Job<D>, result: R) => void;
-  retrying: (job: Job<D>, err: Error, delayMs: number) => void;
-  failed: (job: Job<D>, err: Error) => void;
+  active: (job: Job<Data>) => void;
+  completed: (job: Job<Data>, result: Result) => void;
+  retrying: (job: Job<Data>, err: Error, delayMs: number) => void;
+  failed: (job: Job<Data>, err: Error) => void;
   stopped: () => void;
 }
 
-export interface Worker<D = any, R = any> {
+export interface Worker<Data = any, Result = any> {
   start(): void;
   stop(): Promise<void>;
   wake(): void;
-  addJob(job: Omit<JobInput<D>, 'batchId'>): Promise<number>;
-  addBatch(jobs: JobInput<D>[]): Promise<{ batchId: string; ids: number[] }>;
-  run(job: Omit<JobInput<D>, 'batchId'>, opts?: { timeoutMs?: number }): Promise<R>;
-  getResult(id: number, opts?: { timeoutMs?: number }): Promise<R>;
-  on<E extends keyof WorkerEvents<D, R>>(event: E, listener: WorkerEvents<D, R>[E]): void;
-  off<E extends keyof WorkerEvents<D, R>>(event: E, listener: WorkerEvents<D, R>[E]): void;
-  once<E extends keyof WorkerEvents<D, R>>(event: E, listener: WorkerEvents<D, R>[E]): void;
+  addJob(job: JobInput<Data>): Promise<string>;
+  addBatch(jobs: JobInput<Data>[]): Promise<{ batchId: string; ids: string[] }>;
+  run(job: Omit<JobInput<Data>, 'topic'>, opts?: { timeoutMs?: number }): Promise<Result>;
+  getResult(id: string, opts?: { timeoutMs?: number }): Promise<Result>;
+  on<E extends keyof WorkerEvents<Data, Result>>(event: E, listener: WorkerEvents<Data, Result>[E]): void;
+  off<E extends keyof WorkerEvents<Data, Result>>(event: E, listener: WorkerEvents<Data, Result>[E]): void;
+  once<E extends keyof WorkerEvents<Data, Result>>(event: E, listener: WorkerEvents<Data, Result>[E]): void;
 }
 
-export function createWorker<D = any, R = any>(db: Db, opts: WorkerOptions<D, R>): Worker<D, R>;
-export function migrate(db: Db): Promise<unknown>;
+export function createWorker<Data = any, Result = any>(db: Db, opts: WorkerOptions<Data, Result>): Worker<Data, Result>;
+export function setup(db: Db): Promise<unknown>;

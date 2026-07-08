@@ -43,14 +43,17 @@ function createWorker(db, opts) {
 
   async function addBatch(jobs) {
     const batchId = crypto.randomUUID();
-    const ids = await insert(db, jobs.map(j => ({ ...withTopic(j), batchId: j.batchId ?? batchId })));
+    const ids = await insert(
+      db,
+      jobs.map(j => ({ ...withTopic(j), batchId: j.batchId ?? batchId })),
+    );
     engine.wake();
     return { batchId, ids };
   }
 
   async function run(job, { timeoutMs } = {}) {
     if (!engine.running) throw new Error('pg-throttle: worker stopped'); // check before inserting, else a stopped worker leaves an orphan row
-    const [id] = await insert(db, [withTopic(job)]);
+    const [id] = await insert(db, [{ ...withTopic(job), topic }]); // a foreign-topic job would never resolve here
     const promise = deferreds.awaitJob(id);
     // stop() may have run rejectAll during the insert — reject this late arrival rather than hang.
     if (engine.running) engine.wake();
@@ -59,13 +62,18 @@ function createWorker(db, opts) {
   }
 
   async function getResult(id, { timeoutMs } = {}) {
+    id = String(id);
     const promise = deferreds.awaitJob(id); // sign up before reading — no push lost during peek
-    const row = await peek(db, id);
-    if (!row) deferreds.reject(id, new Error(`pg-throttle: no job ${id}`));
-    else if (row.status === 'C') deferreds.resolve(id, row.result);
-    else if (row.status === 'F') deferreds.reject(id, toError(row.result));
-    // won't be finished here (stopped, or a foreign topic), so reject rather than hang:
-    else if (!engine.running || row.topic !== topic) deferreds.reject(id, new Error(`pg-throttle: no worker running for topic "${row.topic}" in this process`));
+    try {
+      const row = await peek(db, id);
+      if (!row) deferreds.reject(id, new Error(`pg-throttle: no job ${id}`));
+      else if (row.status === 'C') deferreds.resolve(id, row.result);
+      else if (row.status === 'F') deferreds.reject(id, toError(row.result));
+      // won't be finished here (stopped, or a foreign topic), so reject rather than hang:
+      else if (!engine.running || row.topic !== topic) deferreds.reject(id, new Error(`pg-throttle: no worker running for topic "${row.topic}" in this process`));
+    } catch (err) {
+      deferreds.reject(id, err); // a peek failure must land in the promise — an orphaned deferred turns rejectAll into an unhandled rejection
+    }
     return withTimeout(promise, timeoutMs);
   }
 
@@ -74,7 +82,7 @@ function createWorker(db, opts) {
     wake: engine.wake,
     async stop() {
       await engine.stop();
-      deferreds.rejectAll(new Error('pg-throttle: worker stopped')); // abandon still-pending awaits
+      deferreds.rejectAll(new Error('pg-throttle: worker stopped'));
     },
     addJob,
     addBatch,

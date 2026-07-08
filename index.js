@@ -1,4 +1,4 @@
 const createWorker = require('./src/worker');
-const { migrate } = require('./src/model');
+const { setup } = require('./src/model');
 
-module.exports = { createWorker, migrate };
+module.exports = { createWorker, setup };
