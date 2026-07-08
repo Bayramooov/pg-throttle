@@ -3,18 +3,33 @@ const createLimiter = require('./limiter');
 const { createClock, withTimeout } = require('./clock');
 const { toJob, claim, complete, fail, retry, recover } = require('./model');
 
-const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
+function checkInt(name, value, min, max = Infinity) {
+  if (Number.isInteger(value) && value >= min && value <= max) return;
+  const range = max === Infinity ? `>= ${min}` : `${min}-${max}`;
+  throw new Error(`pg-throttle: ${name} must be an integer ${range}`);
+}
 
-const IDLE_BASE_MS = 1000;
+function checkRate(name, rate) {
+  if (rate == null) return;
+  const windows = Array.isArray(rate) ? rate : [rate];
+  for (const w of windows) {
+    checkInt(`${name}.max`, w?.max, 1);
+    checkInt(`${name}.windowMs`, w?.windowMs, 1);
+  }
+}
+
+const IDLE_BASE_MS = 500;
 const MAX_BACKOFF_MS = 60_000; // a long ceiling is fine: same-process enqueues wake the loop, the poll is just a fallback
 const MAX_RETRY_DELAY_MS = 300_000;
 
 function createEngine(db, opts, emit) {
   const {
-    topic = 'DEFAULT',
+    topic = 'DEFAULT', //
     handler,
     topicRate,
     scopeRate,
+    batchSize = 200,
+    concurrency = 10,
     retryLimit = 3,
     retryDelayMs = 5000,
     handlerTimeoutMs = 600_000,
@@ -22,23 +37,30 @@ function createEngine(db, opts, emit) {
   } = opts;
 
   if (typeof handler !== 'function') throw new Error('pg-throttle: handler is required');
-
-  const batchSize = clamp(opts.batchSize ?? 200, 30, 500);
-  const concurrency = clamp(opts.concurrency ?? 10, 1, batchSize);
+  if (typeof onError !== 'function') throw new Error('pg-throttle: onError must be a function');
+  // mirrors the DDL CHECK — an invalid topic would poll forever and fail inserts with a bare constraint error
+  if (!/^[A-Z0-9_.:-]{1,64}$/.test(topic)) throw new Error(`pg-throttle: invalid topic "${topic}" (A-Z 0-9 _ . : -, max 64 chars)`);
+  checkRate('topicRate', topicRate);
+  checkRate('scopeRate', scopeRate);
+  checkInt('batchSize', batchSize, 30, 500);
+  checkInt('concurrency', concurrency, 1, batchSize);
+  checkInt('retryLimit', retryLimit, 0);
+  checkInt('retryDelayMs', retryDelayMs, 0);
+  checkInt('handlerTimeoutMs', handlerTimeoutMs, 0);
 
   const limiter = createLimiter({ topicRate, scopeRate });
   const clock = createClock();
 
   let running = false;
   let loopPromise = null;
-  let delay = IDLE_BASE_MS;
+  let backoffMs = IDLE_BASE_MS;
 
   function backoff() {
-    delay = Math.min(delay * 2, MAX_BACKOFF_MS);
-    return clock.nap(delay);
+    backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
+    return clock.nap(backoffMs);
   }
 
-  function retryDelay(job, err) {
+  function nextRetryMs(job, err) {
     if (Number.isFinite(err?.retryAfterMs)) return err.retryAfterMs;
     return Math.min(retryDelayMs * 2 ** job.retryCount, MAX_RETRY_DELAY_MS);
   }
@@ -54,28 +76,36 @@ function createEngine(db, opts, emit) {
 
   async function processRow(row) {
     const job = toJob(row);
-    if (!(await acquire(job))) return; // stopped mid-wait: leave the row 'R', recovered next start()
+    if (!(await acquire(job))) return; // stopped mid-wait: leave the row 'R' for the loop's final recover()
     emit('active', job);
+    let result, handlerErr;
+    let ok = false;
     try {
       // Can't abort a hung handler — the timeout only frees the slot; withTimeout swallows the zombie's later rejection.
       // ?? null: observers must see the same value complete() stores.
-      const result = (await withTimeout(handler(job), handlerTimeoutMs, `pg-throttle: handler timed out after ${handlerTimeoutMs}ms`)) ?? null;
-      await complete(db, row.id, result);
-      emit('completed', job, result);
+      result = (await withTimeout(handler(job), handlerTimeoutMs, `pg-throttle: handler timed out after ${handlerTimeoutMs}ms`)) ?? null;
+      ok = true;
     } catch (err) {
-      try {
-        const canRetry = err?.retry !== false && retryLimit > 0;
-        const delayMs = retryDelay(job, err);
-        const requeued = canRetry && (await retry(db, row.id, retryLimit, delayMs));
-        if (requeued) {
-          emit('retrying', job, err, delayMs);
-          return;
-        }
-        await fail(db, row.id, { name: err?.name ?? 'Error', message: String(err?.message ?? err) });
-        emit('failed', job, err);
-      } catch (dbErr) {
-        onError(new Error(`pg-throttle: finalize failed (topic=${topic}, id=${row.id})`, { cause: dbErr }));
+      handlerErr = err;
+    }
+    try {
+      if (ok) {
+        await complete(db, row.id, result);
+        emit('completed', job, result);
+        return;
       }
+      const canRetry = handlerErr?.retry !== false && retryLimit > 0;
+      const delayMs = nextRetryMs(job, handlerErr);
+      const requeued = canRetry && (await retry(db, row.id, retryLimit, delayMs));
+      if (requeued) {
+        emit('retrying', job, handlerErr, delayMs);
+        return;
+      }
+      await fail(db, row.id, { name: handlerErr?.name ?? 'Error', message: String(handlerErr?.message ?? handlerErr) });
+      emit('failed', job, handlerErr);
+    } catch (dbErr) {
+      // A finalize DB blip must not fake a handler outcome — leave the row 'R'; recover() re-runs it.
+      onError(new Error(`pg-throttle: finalize failed (topic=${topic}, id=${row.id})`, { cause: dbErr }));
     }
   }
 
@@ -89,7 +119,7 @@ function createEngine(db, opts, emit) {
           await backoff();
           continue;
         }
-        delay = IDLE_BASE_MS;
+        backoffMs = IDLE_BASE_MS;
         let idx = 0;
         const tasks = Array.from({ length: Math.min(concurrency, rows.length) }, async () => {
           while (!clock.stopped && idx < rows.length) await processRow(rows[idx++]);
@@ -105,10 +135,14 @@ function createEngine(db, opts, emit) {
 
   // Returns nothing — the loop runs in the background; awaiting it would hang until stop().
   function start() {
-    if (running) return;
+    if (running) {
+      // a silent return mid-stop would read as a restart
+      if (clock.stopped) throw new Error('pg-throttle: await stop() before start()');
+      return;
+    }
     running = true;
     clock.reset();
-    delay = IDLE_BASE_MS; // reset backoff so a restart polls promptly
+    backoffMs = IDLE_BASE_MS; // so a restart polls promptly
     loopPromise = loop()
       .catch(err => onError(new Error('pg-throttle: loop crashed', { cause: err })))
       .finally(() => {

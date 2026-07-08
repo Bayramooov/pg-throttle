@@ -2,6 +2,7 @@ function createDeferreds() {
   const pending = new Map();
 
   function awaitJob(id) {
+    id = String(id);
     let entry = pending.get(id);
     if (!entry) {
       entry = {};
@@ -15,8 +16,9 @@ function createDeferreds() {
   }
 
   function take(id) {
+    id = String(id);
     const entry = pending.get(id);
-    if (entry) pending.delete(id);
+    pending.delete(id);
     return entry;
   }
 

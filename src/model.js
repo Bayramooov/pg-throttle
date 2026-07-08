@@ -1,11 +1,9 @@
-// The DDL below is mirrored in README.md ("Schema") — keep them in sync.
+// The DDL below is mirrored in README.md ("Table") — keep them in sync.
 const TABLE = 'throttle_jobs';
 
-// ponytail: int4 `id` caps the table at ~2.1B lifetime rows; switch to bigserial (and Number()-cast
-// in toJob/insert) if a queue will ever exceed that.
-const SCHEMA_SQL = `
+const DDL = `
   CREATE TABLE IF NOT EXISTS ${TABLE} (
-    id           serial      NOT NULL PRIMARY KEY,
+    id           bigserial   NOT NULL PRIMARY KEY,
     topic        text        NOT NULL DEFAULT 'DEFAULT',
     scope        text,
     data         jsonb       NOT NULL DEFAULT '{}',
@@ -24,25 +22,32 @@ const SCHEMA_SQL = `
     CONSTRAINT ${TABLE}_retry_chk  CHECK (retry_count >= 0)
   );
   CREATE INDEX IF NOT EXISTS ${TABLE}_claim_idx
+    ON ${TABLE} (topic, priority DESC, created_at, id) WHERE status = 'P';
+  CREATE INDEX IF NOT EXISTS ${TABLE}_scope_idx
     ON ${TABLE} (topic, scope, priority DESC, created_at, id) WHERE status = 'P';
   CREATE INDEX IF NOT EXISTS ${TABLE}_recover_idx
     ON ${TABLE} (topic) WHERE status = 'R';
 `;
 
-function migrate(db) {
-  return db.query(SCHEMA_SQL);
+function setup(db) {
+  return db.query(DDL);
 }
 
 function toJob(row) {
   return {
-    id: row.id,
+    id: String(row.id),
     topic: row.topic,
     scope: row.scope,
     data: row.data,
     priority: row.priority,
+    status: row.status,
     retryCount: row.retry_count,
     startAfter: row.start_after,
+    result: row.result,
+    batchId: row.batch_id,
     createdAt: row.created_at,
+    startedAt: row.started_at,
+    completedAt: row.completed_at,
   };
 }
 
@@ -51,7 +56,7 @@ async function insert(db, jobs) {
   const params = [];
   const tuples = jobs.map((j, i) => {
     const base = i * 6;
-    params.push(j.topic ?? 'DEFAULT', j.scope ?? null, JSON.stringify(j.data ?? {}), j.priority ?? 0, j.startAfter ?? null, j.batchId ?? null);
+    params.push(j.topic, j.scope ?? null, JSON.stringify(j.data ?? {}), j.priority ?? 0, j.startAfter ?? null, j.batchId ?? null);
     return `($${base + 1}, $${base + 2}, $${base + 3}::jsonb, $${base + 4}, $${base + 5}, $${base + 6})`;
   });
   const { rows } = await db.query(
@@ -59,7 +64,7 @@ async function insert(db, jobs) {
      VALUES ${tuples.join(', ')} RETURNING id`,
     params,
   );
-  return rows.map(r => r.id);
+  return rows.map(r => String(r.id));
 }
 
 async function claim(db, { topic, batchSize, scopeDepth }) {
@@ -83,10 +88,13 @@ async function claim(db, { topic, batchSize, scopeDepth }) {
         ORDER BY j.priority DESC, j.created_at, j.id
         LIMIT $2
         FOR UPDATE OF j SKIP LOCKED
+      ),
+      updated AS (
+        UPDATE ${TABLE} j SET status = 'R', started_at = now()
+        FROM picked WHERE j.id = picked.id AND j.status = 'P'
+        RETURNING j.*
       )
-      UPDATE ${TABLE} j SET status = 'R', started_at = now()
-      FROM picked WHERE j.id = picked.id AND j.status = 'P'
-      RETURNING j.*
+      SELECT * FROM updated ORDER BY priority DESC, created_at, id
     `
     : `
       WITH picked AS (
@@ -97,13 +105,16 @@ async function claim(db, { topic, batchSize, scopeDepth }) {
         ORDER BY priority DESC, created_at, id
         LIMIT $2
         FOR UPDATE SKIP LOCKED
+      ),
+      updated AS (
+        UPDATE ${TABLE} j SET status = 'R', started_at = now()
+        FROM picked WHERE j.id = picked.id AND j.status = 'P'
+        RETURNING j.*
       )
-      UPDATE ${TABLE} j SET status = 'R', started_at = now()
-      FROM picked WHERE j.id = picked.id AND j.status = 'P'
-      RETURNING j.*
+      SELECT * FROM updated ORDER BY priority DESC, created_at, id
     `;
 
-  const params = partitioned ? [topic ?? 'DEFAULT', batchSize, scopeDepth] : [topic ?? 'DEFAULT', batchSize];
+  const params = partitioned ? [topic, batchSize, scopeDepth] : [topic, batchSize];
   const { rows } = await db.query(sql, params);
   return rows;
 }
@@ -113,11 +124,32 @@ async function peek(db, id) {
   return rows[0] ?? null;
 }
 
+// A stringify throw in finalize would strand the row 'R'.
+function toJson(value) {
+  try {
+    return JSON.stringify(value ?? null);
+  } catch {
+    const seen = new WeakSet();
+    try {
+      return JSON.stringify(value, (key, v) => {
+        if (typeof v === 'bigint') return v.toString();
+        if (typeof v === 'object' && v !== null) {
+          if (seen.has(v)) return '[Circular]';
+          seen.add(v);
+        }
+        return v;
+      });
+    } catch {
+      return '"[Unserializable]"'; // a getter or toJSON can still throw
+    }
+  }
+}
+
 function complete(db, id, result) {
   return db.query(
     `UPDATE ${TABLE} SET status='C', result=$2::jsonb, completed_at=now()
      WHERE id=$1 AND status='R'`,
-    [id, JSON.stringify(result ?? null)],
+    [id, toJson(result)],
   );
 }
 
@@ -125,19 +157,18 @@ function fail(db, id, summary) {
   return db.query(
     `UPDATE ${TABLE} SET status='F', result=$2::jsonb, completed_at=now()
      WHERE id=$1 AND status='R'`,
-    [id, JSON.stringify(summary ?? null)],
+    [id, toJson(summary)],
   );
 }
 
-async function retry(db, id, retryLimit, retryDelayMs) {
+async function retry(db, id, retryLimit, delayMs) {
   const { rowCount } = await db.query(
     `UPDATE ${TABLE}
        SET status='P', retry_count=retry_count+1,
            start_after = now() + ($3 * interval '1 millisecond'),
            started_at = NULL
-     WHERE id=$1 AND status='R' AND retry_count < $2
-     RETURNING id`,
-    [id, retryLimit, retryDelayMs],
+     WHERE id=$1 AND status='R' AND retry_count < $2`,
+    [id, retryLimit, delayMs],
   );
   return rowCount > 0;
 }
@@ -146,8 +177,8 @@ function recover(db, topic) {
   return db.query(
     `UPDATE ${TABLE} SET status='P', started_at=NULL
      WHERE topic=$1 AND status='R'`,
-    [topic ?? 'DEFAULT'],
+    [topic],
   );
 }
 
-module.exports = { migrate, toJob, insert, claim, peek, complete, fail, retry, recover };
+module.exports = { setup, toJob, insert, claim, peek, complete, fail, retry, recover };
