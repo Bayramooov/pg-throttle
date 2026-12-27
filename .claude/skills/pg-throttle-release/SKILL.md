@@ -56,7 +56,7 @@ gh run watch $(gh run list --workflow publish.yml --limit 1 --json databaseId --
 
 The tag is the bare version, no `v`: `publish.yml` refuses a tag that differs from package.json.
 
-If the publish step fails with `npm error 404 Not Found - PUT https://registry.npmjs.org/pg-throttle`, npm does not trust the workflow. The 404 means "no permission", not "no package". That trust is set on npmjs.com (pg-throttle → Settings → Trusted Publisher → GitHub Actions: user `Bayramooov`, repository `pg-throttle`, workflow filename `publish.yml`, no environment) and only the maintainer can do it. This happened on 0.2.0, the first release through this workflow.
+If the publish step fails with `npm error 404 Not Found - PUT https://registry.npmjs.org/pg-throttle`, npm does not trust the workflow. The 404 means "no permission", not "no package". That trust is set on npmjs.com (pg-throttle → Settings → Trusted Publisher → GitHub Actions: user `Bayramooov`, repository `pg-throttle`, workflow filename `publish.yml`, no environment) and only the maintainer can do it. Every field is case-sensitive, npm checks nothing when the entry is saved, and an entry cannot be edited, only deleted and made again. On 0.2.0 the entry was first missing and then had the user name in lower case; both gave the same 404.
 
 The workflow itself is not the cause when the log shows npm 11.5.1 or newer and the tarball listing before the error. The job's "GITHUB_TOKEN Permissions" block never lists `id-token`, also when it is granted.
 
@@ -77,7 +77,7 @@ npm view pg-throttle version dist.attestations.provenance.predicateType
 T=$(mktemp -d) && cd "$T" && npm init -y >/dev/null && npm install pg-throttle@<x.y.z> pg
 ```
 
-Then run one job through it against a real Postgres: `setup`, `createWorker`, `addJob`, wait for `completed`, `stop`. The registry can take a minute to show a new version.
+Then run one job through it against a real Postgres: `setup`, `createWorker`, `addJob`, wait for `completed`, `stop`. The local npm cache can show the old version for minutes: add `--prefer-online`, and check with `npm audit signatures` that the package carries its attestation.
 
 ## 6. Tidy
 
