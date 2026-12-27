@@ -1,6 +1,6 @@
 {
   "name": "pg-throttle",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Durable job queue in your Postgres with multi-level, multi-window rate limiting. No Redis, no broker, zero dependencies.",
   "main": "index.js",
   "types": "index.d.ts",
@@ -10,6 +10,9 @@
     "./package.json": "./package.json"
   },
   "files": ["index.js", "index.d.ts", "src"],
+  "scripts": {
+    "test": "node --test --test-timeout=10000 --experimental-test-coverage --test-coverage-exclude=test/** --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100"
+  },
   "keywords": [
     "postgres",
     "postgresql",
@@ -30,6 +33,6 @@
   },
   "homepage": "https://github.com/Bayramooov/pg-throttle#readme",
   "bugs": { "url": "https://github.com/Bayramooov/pg-throttle/issues" },
-  "engines": { "node": ">=18" },
-  "devDependencies": { "pg": "^8.11.0" }
+  "engines": { "node": ">=22" },
+  "devDependencies": { "pg": "^8.23.1" }
 }

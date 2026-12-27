@@ -1,8 +1,20 @@
-// The DDL below is mirrored in README.md ("Table") — keep them in sync.
+// The DDL below is copied in README.md ("Table"). Keep the two the same.
 const TABLE = 'throttle_jobs';
+const MAX_BATCH = 10_000; // six bind params per job, and Postgres takes 65,535 per statement
+const DUE = `status = 'P' AND (start_after IS NULL OR start_after <= now())`;
 
-const DDL = `
-  CREATE TABLE IF NOT EXISTS ${TABLE} (
+// A schema can't be a bind param, so it is checked here, then quoted (it may be a reserved word).
+function tableName(schema) {
+  if (schema == null) return TABLE;
+  if (typeof schema !== 'string' || !/^[a-z0-9_]{1,63}$/.test(schema)) {
+    throw new Error(`pg-throttle: invalid schema "${String(schema)}" (a-z 0-9 _, max 63 chars)`);
+  }
+  return `"${schema}".${TABLE}`;
+}
+
+// Constraint and index names take no schema: they live in the table's.
+const ddl = table => `
+  CREATE TABLE IF NOT EXISTS ${table} (
     id           bigserial   NOT NULL PRIMARY KEY,
     topic        text        NOT NULL DEFAULT 'DEFAULT',
     scope        text,
@@ -22,15 +34,16 @@ const DDL = `
     CONSTRAINT ${TABLE}_retry_chk  CHECK (retry_count >= 0)
   );
   CREATE INDEX IF NOT EXISTS ${TABLE}_claim_idx
-    ON ${TABLE} (topic, priority DESC, created_at, id) WHERE status = 'P';
+    ON ${table} (topic, priority DESC, created_at, id) WHERE status = 'P';
   CREATE INDEX IF NOT EXISTS ${TABLE}_scope_idx
-    ON ${TABLE} (topic, scope, priority DESC, created_at, id) WHERE status = 'P';
+    ON ${table} (topic, scope, priority DESC, created_at, id) WHERE status = 'P';
   CREATE INDEX IF NOT EXISTS ${TABLE}_recover_idx
-    ON ${TABLE} (topic) WHERE status = 'R';
+    ON ${table} (topic) WHERE status = 'R';
 `;
 
-function setup(db) {
-  return db.query(DDL);
+// async, so that an invalid schema rejects instead of throwing
+async function setup(db, { schema } = {}) {
+  return db.query(ddl(tableName(schema)));
 }
 
 function toJob(row) {
@@ -51,134 +64,125 @@ function toJob(row) {
   };
 }
 
-async function insert(db, jobs) {
-  if (!jobs.length) return [];
-  const params = [];
-  const tuples = jobs.map((j, i) => {
-    const base = i * 6;
-    params.push(j.topic, j.scope ?? null, JSON.stringify(j.data ?? {}), j.priority ?? 0, j.startAfter ?? null, j.batchId ?? null);
-    return `($${base + 1}, $${base + 2}, $${base + 3}::jsonb, $${base + 4}, $${base + 5}, $${base + 6})`;
-  });
-  const { rows } = await db.query(
-    `INSERT INTO ${TABLE} (topic, scope, data, priority, start_after, batch_id)
-     VALUES ${tuples.join(', ')} RETURNING id`,
-    params,
-  );
-  return rows.map(r => String(r.id));
-}
+// jsonb refuses \u0000 and half of a surrogate pair (a string cut mid-emoji). JSON.stringify writes both as these
+// escapes. The first alternative matches an escaped backslash, so a literal "\u0000" in the text is left alone.
+const PG_UNSAFE = /\\\\|\\u(?:0000|d[89a-f][0-9a-f]{2})/g;
 
-async function claim(db, { topic, batchSize, scopeDepth }) {
-  const partitioned = Number.isFinite(scopeDepth); // finite scopeDepth ⇒ cap rows per scope
-
-  const sql = partitioned
-    ? `
-      WITH ranked AS (
-        SELECT id,
-               ROW_NUMBER() OVER (PARTITION BY scope
-                                  ORDER BY priority DESC, created_at, id) AS rn
-        FROM ${TABLE}
-        WHERE topic = $1
-          AND status = 'P'
-          AND (start_after IS NULL OR start_after <= now())
-      ),
-      picked AS (
-        SELECT r.id FROM ranked r
-        JOIN ${TABLE} j ON j.id = r.id
-        WHERE j.scope IS NULL OR r.rn <= $3
-        ORDER BY j.priority DESC, j.created_at, j.id
-        LIMIT $2
-        FOR UPDATE OF j SKIP LOCKED
-      ),
-      updated AS (
-        UPDATE ${TABLE} j SET status = 'R', started_at = now()
-        FROM picked WHERE j.id = picked.id AND j.status = 'P'
-        RETURNING j.*
-      )
-      SELECT * FROM updated ORDER BY priority DESC, created_at, id
-    `
-    : `
-      WITH picked AS (
-        SELECT id FROM ${TABLE}
-        WHERE topic = $1
-          AND status = 'P'
-          AND (start_after IS NULL OR start_after <= now())
-        ORDER BY priority DESC, created_at, id
-        LIMIT $2
-        FOR UPDATE SKIP LOCKED
-      ),
-      updated AS (
-        UPDATE ${TABLE} j SET status = 'R', started_at = now()
-        FROM picked WHERE j.id = picked.id AND j.status = 'P'
-        RETURNING j.*
-      )
-      SELECT * FROM updated ORDER BY priority DESC, created_at, id
-    `;
-
-  const params = partitioned ? [topic, batchSize, scopeDepth] : [topic, batchSize];
-  const { rows } = await db.query(sql, params);
-  return rows;
-}
-
-async function peek(db, id) {
-  const { rows } = await db.query(`SELECT status, result, topic FROM ${TABLE} WHERE id = $1`, [id]);
-  return rows[0] ?? null;
-}
-
-// A stringify throw in finalize would strand the row 'R'.
+// A value Postgres would refuse is stored degraded: an outcome that can't be written makes the job run again.
 function toJson(value) {
+  return stringify(value).replace(PG_UNSAFE, match => (match === '\\\\' ? match : '\\ufffd'));
+}
+
+// JSON has no BigInt, so one is stored as a string.
+function bigintAsString(key, value) {
+  return typeof value === 'bigint' ? String(value) : value;
+}
+
+function stringify(value) {
   try {
-    return JSON.stringify(value ?? null);
+    // undefined, a function and a symbol have no JSON: they are stored as null
+    return JSON.stringify(value, bigintAsString) ?? 'null';
   } catch {
-    const seen = new WeakSet();
-    try {
-      return JSON.stringify(value, (key, v) => {
-        if (typeof v === 'bigint') return v.toString();
-        if (typeof v === 'object' && v !== null) {
-          if (seen.has(v)) return '[Circular]';
-          seen.add(v);
-        }
-        return v;
-      });
-    } catch {
-      return '"[Unserializable]"'; // a getter or toJSON can still throw
-    }
+    return '"[Unserializable]"'; // a cycle, or a getter or toJSON that throws
   }
 }
 
-function complete(db, id, result) {
-  return db.query(
-    `UPDATE ${TABLE} SET status='C', result=$2::jsonb, completed_at=now()
-     WHERE id=$1 AND status='R'`,
-    [id, toJson(result)],
-  );
+function createModel(db, schema) {
+  const table = tableName(schema);
+
+  async function query(text, params) {
+    const { rows } = await db.query(text, params);
+    return rows;
+  }
+
+  async function insert(jobs) {
+    if (!jobs.length) return [];
+    if (jobs.length > MAX_BATCH) throw new Error(`pg-throttle: a batch holds at most ${MAX_BATCH} jobs`);
+    const params = [];
+    const tuples = jobs.map((job, i) => {
+      params.push(
+        job.topic,
+        job.scope ?? null,
+        JSON.stringify(job.data ?? {}),
+        job.priority ?? 0,
+        job.startAfter ?? null,
+        job.batchId ?? null,
+      );
+      const n = i * 6;
+      return `($${n + 1}, $${n + 2}, $${n + 3}::jsonb, $${n + 4}, $${n + 5}, $${n + 6})`;
+    });
+    const rows = await query(
+      `INSERT INTO ${table} (topic, scope, data, priority, start_after, batch_id)
+       VALUES ${tuples.join(', ')}
+       RETURNING id`,
+      params,
+    );
+    return rows.map(row => String(row.id));
+  }
+
+  // SKIP LOCKED: a concurrent claim passes over these rows instead of waiting.
+  // With a scopeDepth, only the first scopeDepth due rows of a scope count, so one busy scope can't fill the batch.
+  async function claim(topic, batchSize, scopeDepth) {
+    const rows = await query(
+      `WITH picked AS (
+         SELECT id FROM ${table} j
+         WHERE topic = $1 AND ${DUE}
+           AND ($3::int IS NULL OR scope IS NULL OR id IN (
+                 SELECT id FROM ${table}
+                 WHERE topic = j.topic AND scope = j.scope AND ${DUE}
+                 ORDER BY priority DESC, created_at, id
+                 LIMIT $3))
+         ORDER BY priority DESC, created_at, id
+         LIMIT $2
+         FOR UPDATE SKIP LOCKED
+       ), claimed AS (
+         UPDATE ${table} j SET status = 'R', started_at = now()
+         FROM picked
+         WHERE j.id = picked.id AND j.status = 'P'
+         RETURNING j.*
+       )
+       SELECT * FROM claimed ORDER BY priority DESC, created_at, id`,
+      [topic, batchSize, scopeDepth],
+    );
+    return rows.map(toJob);
+  }
+
+  function release(ids) {
+    return query(`UPDATE ${table} SET status = 'P', started_at = NULL WHERE id = ANY($1) AND status = 'R'`, [ids]);
+  }
+
+  // Tried twice: a hiccup must not cost a second run of a finished handler. The status = 'R' guard makes a
+  // repeat harmless.
+  async function finish(id, status, result) {
+    const text = `UPDATE ${table} SET status = $2, result = $3::jsonb, completed_at = now()
+                  WHERE id = $1 AND status = 'R'`;
+    const params = [id, status, toJson(result)];
+    try {
+      await query(text, params);
+    } catch {
+      await query(text, params);
+    }
+  }
+
+  // False once the retries are spent.
+  async function retry(id, retryLimit, delayMs) {
+    const rows = await query(
+      `UPDATE ${table}
+       SET status = 'P', retry_count = retry_count + 1, started_at = NULL,
+           start_after = now() + $3 * interval '1 millisecond'
+       WHERE id = $1 AND status = 'R' AND retry_count < $2
+       RETURNING id`,
+      [id, retryLimit, delayMs],
+    );
+    return rows.length > 0;
+  }
+
+  async function running(topic) {
+    const rows = await query(`SELECT * FROM ${table} WHERE topic = $1 AND status = 'R'`, [topic]);
+    return rows.map(toJob);
+  }
+
+  return { insert, claim, release, finish, retry, running };
 }
 
-function fail(db, id, summary) {
-  return db.query(
-    `UPDATE ${TABLE} SET status='F', result=$2::jsonb, completed_at=now()
-     WHERE id=$1 AND status='R'`,
-    [id, toJson(summary)],
-  );
-}
-
-async function retry(db, id, retryLimit, delayMs) {
-  const { rowCount } = await db.query(
-    `UPDATE ${TABLE}
-       SET status='P', retry_count=retry_count+1,
-           start_after = now() + ($3 * interval '1 millisecond'),
-           started_at = NULL
-     WHERE id=$1 AND status='R' AND retry_count < $2`,
-    [id, retryLimit, delayMs],
-  );
-  return rowCount > 0;
-}
-
-function recover(db, topic) {
-  return db.query(
-    `UPDATE ${TABLE} SET status='P', started_at=NULL
-     WHERE topic=$1 AND status='R'`,
-    [topic],
-  );
-}
-
-module.exports = { setup, toJob, insert, claim, peek, complete, fail, retry, recover };
+module.exports = { setup, createModel };

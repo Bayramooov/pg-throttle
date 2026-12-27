@@ -1,66 +1,79 @@
+const SWEEP_EVERY = 10_000; // reserves
+
 function toArray(rate) {
   if (rate == null) return [];
   return Array.isArray(rate) ? rate : [rate];
 }
 
-function createLimiter({ topicRate, scopeRate } = {}, now = () => performance.now()) {
+function createLimiter({ topicRate, scopeRate }, now = () => performance.now()) {
+  // Each window keeps, per key, the start times still inside it, oldest first.
   const windows = [
-    ...toArray(topicRate).map(w => ({ dim: 'topic', ...w, records: new Map() })), //
-    ...toArray(scopeRate).map(w => ({ dim: 'scope', ...w, records: new Map() })),
+    ...toArray(topicRate).map(w => ({ ...w, dim: 'topic', records: new Map() })),
+    ...toArray(scopeRate).map(w => ({ ...w, dim: 'scope', records: new Map() })),
   ];
 
+  // How many jobs of one scope may start at once: the smallest scope max. null without a scopeRate.
   const scopeMaxes = toArray(scopeRate).map(w => w.max);
-  const scopeDepth = scopeMaxes.length ? Math.min(...scopeMaxes) : Infinity;
+  const scopeDepth = scopeMaxes.length ? Math.min(...scopeMaxes) : null;
 
-  function keyOf(w, job) {
-    if (w.dim === 'topic') return job.topic;
-    return job.scope;
+  // A job without a scope skips the scope windows.
+  function windowsOf(job) {
+    const pairs = [];
+    for (const w of windows) {
+      const key = w.dim === 'topic' ? job.topic : job.scope;
+      if (key != null) pairs.push([w, key]);
+    }
+    return pairs;
   }
 
   function waitNeeded(w, key, t) {
     const times = w.records.get(key);
     if (!times) return 0;
-    while (times.length && times[0] <= t - w.windowMs) times.shift();
+    let expired = 0;
+    while (expired < times.length && times[expired] <= t - w.windowMs) expired++;
+    times.splice(0, expired); // one cut: a shift() per entry is quadratic in a window of many thousands
     if (times.length === 0) {
       w.records.delete(key);
       return 0;
     }
-    return times.length < w.max ? 0 : times[0] + w.windowMs - t;
+    if (times.length < w.max) return 0;
+    return times[0] + w.windowMs - t;
   }
 
-  function record(w, key, t) {
-    const times = w.records.get(key);
-    if (times) times.push(t);
-    else w.records.set(key, [t]);
-  }
-
-  let reserves = 0;
-
-  // waitNeeded only prunes keys it revisits — one-shot scopes would pile up forever.
+  // waitNeeded only cleans the keys it is asked about. Without this, scopes seen once would stay forever.
   function sweep(t) {
     for (const w of windows) {
       for (const [key, times] of w.records) {
-        if (times[times.length - 1] <= t - w.windowMs) w.records.delete(key);
+        const newest = times[times.length - 1];
+        if (newest <= t - w.windowMs) w.records.delete(key);
       }
     }
   }
 
-  // No await between the check and the record, so concurrent callers can't over-admit.
+  let reserves = 0;
+
+  // All or nothing: records the start in every window and returns 0, or records nothing and returns the wait.
+  // Nothing is awaited in between, so two callers can't both take the last place.
   function reserve(job) {
     const t = now();
-    if (++reserves >= 10_000) {
+    reserves += 1;
+    if (reserves >= SWEEP_EVERY) {
       reserves = 0;
       sweep(t);
     }
-    const active = [];
-    for (const w of windows) {
-      const key = keyOf(w, job);
-      if (key != null) active.push([w, key]);
-    }
+
+    const pairs = windowsOf(job);
     let waitMs = 0;
-    for (const [w, key] of active) waitMs = Math.max(waitMs, waitNeeded(w, key, t));
-    if (waitMs > 0) return waitMs; // all-or-nothing: record nothing unless every window has room
-    for (const [w, key] of active) record(w, key, t);
+    for (const [w, key] of pairs) {
+      waitMs = Math.max(waitMs, waitNeeded(w, key, t));
+    }
+    if (waitMs > 0) return waitMs;
+
+    for (const [w, key] of pairs) {
+      const times = w.records.get(key);
+      if (times) times.push(t);
+      else w.records.set(key, [t]);
+    }
     return 0;
   }
 

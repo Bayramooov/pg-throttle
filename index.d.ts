@@ -1,5 +1,5 @@
 export interface Db {
-  query(text: string, params?: unknown[]): Promise<{ rows: any[]; rowCount: number | null }>;
+  query(text: string, params?: unknown[]): Promise<{ rows: any[] }>;
 }
 
 export interface RateWindow {
@@ -26,6 +26,7 @@ export interface Job<Data = any> {
 
 export interface WorkerOptions<Data = any, Result = any> {
   topic?: string;
+  schema?: string;
   handler: (job: Job<Data>) => Result | Promise<Result>;
   topicRate?: Rate;
   scopeRate?: Rate;
@@ -38,12 +39,11 @@ export interface WorkerOptions<Data = any, Result = any> {
 }
 
 export interface JobInput<Data = any> {
-  topic?: string;
   scope?: string | null;
   data?: Data;
   priority?: number;
   startAfter?: Date | null;
-  batchId?: string;
+  batchId?: string | null;
 }
 
 export interface WorkerEvents<Data = any, Result = any> {
@@ -61,12 +61,10 @@ export interface Worker<Data = any, Result = any> {
   wake(): void;
   addJob(job: JobInput<Data>): Promise<string>;
   addBatch(jobs: JobInput<Data>[]): Promise<{ batchId: string; ids: string[] }>;
-  run(job: Omit<JobInput<Data>, 'topic'>, opts?: { timeoutMs?: number }): Promise<Result>;
-  getResult(id: string, opts?: { timeoutMs?: number }): Promise<Result>;
   on<E extends keyof WorkerEvents<Data, Result>>(event: E, listener: WorkerEvents<Data, Result>[E]): void;
   off<E extends keyof WorkerEvents<Data, Result>>(event: E, listener: WorkerEvents<Data, Result>[E]): void;
   once<E extends keyof WorkerEvents<Data, Result>>(event: E, listener: WorkerEvents<Data, Result>[E]): void;
 }
 
 export function createWorker<Data = any, Result = any>(db: Db, opts: WorkerOptions<Data, Result>): Worker<Data, Result>;
-export function setup(db: Db): Promise<unknown>;
+export function setup(db: Db, opts?: { schema?: string }): Promise<unknown>;
