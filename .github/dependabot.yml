@@ -1,0 +1,10 @@
+version: 2
+updates:
+  - package-ecosystem: npm # the only dependency is pg, used by the tests
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions # keeps the pinned commit SHAs current
+    directory: /
+    schedule:
+      interval: weekly

@@ -1,0 +1,31 @@
+name: Publish
+
+# Publishing a GitHub release publishes that version to npm. No token is stored anywhere: npm trusts this workflow
+# directly (npmjs.com → pg-throttle → Settings → Trusted publishing) and attaches a provenance attestation that links
+# the tarball to this commit.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # the OIDC token npm exchanges for the right to publish
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false # nothing cached may reach a published tarball
+      - name: The release tag must match package.json
+        run: test "$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
+      - run: npm publish --access public
