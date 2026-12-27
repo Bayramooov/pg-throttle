@@ -56,7 +56,17 @@ gh run watch $(gh run list --workflow publish.yml --limit 1 --json databaseId --
 
 The tag is the bare version, no `v`: `publish.yml` refuses a tag that differs from package.json.
 
-If the publish job fails with an authentication error, npm does not trust the workflow yet. That is set on npmjs.com (pg-throttle → Settings → Trusted publishing: repository `Bayramooov/pg-throttle`, workflow `publish.yml`) and only the maintainer can do it. Afterwards re-run the failed job; the release and the tag stay as they are. Never publish from a laptop instead: the package would lose its provenance.
+If the publish step fails with `npm error 404 Not Found - PUT https://registry.npmjs.org/pg-throttle`, npm does not trust the workflow. The 404 means "no permission", not "no package". That trust is set on npmjs.com (pg-throttle → Settings → Trusted Publisher → GitHub Actions: user `Bayramooov`, repository `pg-throttle`, workflow filename `publish.yml`, no environment) and only the maintainer can do it. This happened on 0.2.0, the first release through this workflow.
+
+The workflow itself is not the cause when the log shows npm 11.5.1 or newer and the tarball listing before the error. The job's "GITHUB_TOKEN Permissions" block never lists `id-token`, also when it is granted.
+
+Afterwards run the failed job again; the release and the tag stay as they are:
+
+```bash
+gh run rerun <run> --failed && gh run watch <run> --exit-status
+```
+
+Never publish from a laptop instead: the package would lose its provenance.
 
 A version that reached npm cannot be published again. A release that went out wrong is answered with the next patch version.
 

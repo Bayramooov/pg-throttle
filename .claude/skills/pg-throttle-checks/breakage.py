@@ -2,6 +2,7 @@
 """Break one line at a time and check that the test suite notices.
 
 Works on a COPY of the repository, so the real one stays free to edit and to test while this runs.
+The copy leaves out .git and build folders (SKIP below) and links node_modules and virtualenvs to the original.
 
     python3 breakage.py <repo> <list.py> [--cmd "npm test"] [--timeout 120] [--env KEY=VALUE]... [--check] [label]...
 
@@ -11,11 +12,14 @@ Works on a COPY of the repository, so the real one stays free to edit and to tes
     new    what replaces it (may be "")
     label  what is broken, in a few words: "runs a job after stop"
 
---check   only verify that every `old` still occurs exactly once (a second or two; run it after editing the source)
-label...  run only these
+--cmd      the test command, run in the copy (default: npm test)
+--timeout  seconds one run of the suite may take before it is killed (default: 120)
+--check    only verify the list against the source, in a second or two; run it after editing the source
+label...   run only these (the whole label, exactly); costs one untouched run plus one run per label
 
-Exit code 0 when every breakage was caught. A SURVIVED line is a gap in the tests; a STALE line is a list entry
-whose `old` text is no longer in the file.
+Output, one line per breakage: `caught` (the suite failed, or hung and was killed) or `SURVIVED` (the suite still
+passed: a gap in the tests). Before anything runs, the list is checked: an entry whose `old` does not occur
+exactly once is reported as stale and nothing else happens. Exit code 0 only when every breakage was caught.
 """
 import argparse, os, runpy, shutil, signal, subprocess, sys, tempfile, time
 
